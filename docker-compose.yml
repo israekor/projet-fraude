@@ -1,0 +1,162 @@
+name: fraude
+
+x-spark: &spark
+  build: { context: ., dockerfile: docker/spark.Dockerfile }
+  image: fraude-spark:1.0
+  profiles: [jobs]
+  volumes: ["./data:/data:ro"]
+
+services:
+  # ---------- INGESTION ----------
+  kafka:
+    image: apache/kafka:3.9.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller          # mode KRaft : pas besoin de ZooKeeper
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: INTERNE://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNE://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNE:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNE
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list"]
+      interval: 15s
+      timeout: 15s
+      retries: 10
+
+  kafka-init:
+    image: apache/kafka:3.9.0
+    depends_on: { kafka: { condition: service_healthy } }
+    command: ["/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:9092", "--create",
+              "--if-not-exists", "--topic", "transactions", "--partitions", "3", "--replication-factor", "1"]
+
+  # ---------- STOCKAGE ----------
+  namenode:
+    image: apache/hadoop:3.3.6
+    hostname: namenode
+    user: root
+    command: ["hdfs", "namenode"]
+    ports: ["9870:9870"]                              # interface web HDFS
+    environment: &hadoop
+      ENSURE_NAMENODE_DIR: /hadoop/dfs/name           # formate HDFS au premier démarrage seulement
+      HADOOP_HEAPSIZE_MAX: 512m
+      CORE-SITE.XML_fs.defaultFS: hdfs://namenode:8020
+      HDFS-SITE.XML_dfs.namenode.rpc-address: namenode:8020
+      HDFS-SITE.XML_dfs.namenode.name.dir: /hadoop/dfs/name
+      HDFS-SITE.XML_dfs.datanode.data.dir: /hadoop/dfs/data
+      HDFS-SITE.XML_dfs.replication: "1"              # un seul datanode
+      HDFS-SITE.XML_dfs.permissions.enabled: "false"  # simplification pour un projet local
+      HDFS-SITE.XML_dfs.namenode.datanode.registration.ip-hostname-check: "false"
+    volumes: ["hdfs-name:/hadoop/dfs"]
+
+  datanode:
+    image: apache/hadoop:3.3.6
+    user: root
+    command: ["hdfs", "datanode"]
+    depends_on: [namenode]
+    environment:
+      <<: *hadoop
+      ENSURE_NAMENODE_DIR: ""
+      WAITFOR: ""
+    volumes: ["hdfs-data:/hadoop/dfs"]
+    healthcheck:                                      # prêt quand HDFS accepte les écritures
+      test: ["CMD-SHELL", "/opt/hadoop/bin/hdfs dfsadmin -safemode get | grep -q OFF"]
+      interval: 20s
+      timeout: 20s
+      retries: 10
+
+  cassandra:
+    image: cassandra:4.1
+    environment: { MAX_HEAP_SIZE: 512M, HEAP_NEWSIZE: 128M }
+    volumes: ["cassandra:/var/lib/cassandra"]
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE KEYSPACES'"]
+      interval: 20s
+      timeout: 20s
+      retries: 15
+
+  cassandra-init:
+    image: cassandra:4.1
+    depends_on: { cassandra: { condition: service_healthy } }
+    volumes: ["./docker/cassandra:/schema:ro"]
+    entrypoint: ["cqlsh", "cassandra", "-f", "/schema/schema.cql"]
+
+  # ---------- SQL DISTRIBUÉ (IMPALA) ----------
+  hive-metastore:
+    image: apache/impala:4.5.0-impala_quickstart_hms
+    hostname: hive-metastore
+    command: ["hms"]
+    depends_on: { datanode: { condition: service_healthy } }
+    environment: { HADOOP_HEAPSIZE: "768" }
+    volumes: ["metastore:/var/lib/hive", "./docker/conf-hive:/opt/hive/conf:ro"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 9083"]
+      interval: 10s
+      retries: 20
+
+  statestored:
+    image: apache/impala:4.5.0-statestored
+    command: ["-redirect_stdout_stderr=false", "-logtostderr"]
+    volumes: ["./docker/conf-hive:/opt/impala/conf:ro"]
+
+  catalogd:
+    image: apache/impala:4.5.0-catalogd
+    depends_on:
+      statestored: { condition: service_started }
+      hive-metastore: { condition: service_healthy }
+    command: ["-redirect_stdout_stderr=false", "-logtostderr"]
+    environment: { JAVA_TOOL_OPTIONS: -Xmx768m }
+    volumes: ["./docker/conf-hive:/opt/impala/conf:ro"]
+
+  impalad:
+    image: apache/impala:4.5.0-impalad_coord_exec
+    depends_on: [statestored, catalogd]
+    ports: ["21050:21050", "25000:25000"]             # SQL (JDBC) et interface web
+    command: ["-redirect_stdout_stderr=false", "-logtostderr", "-mem_limit=3gb",
+              "-default_query_options=mt_dop=2"]
+    environment: { JAVA_TOOL_OPTIONS: -Xmx1g }
+    volumes: ["./docker/conf-hive:/opt/impala/conf:ro"]
+
+  impala-shell:
+    image: apache/impala:4.5.0-impala_quickstart_client
+    profiles: [jobs]
+    entrypoint: ["impala-shell", "-i", "impalad:21050", "--protocol=hs2"]
+    volumes: ["./impala:/sql:ro"]
+
+  # ---------- TRAITEMENTS SPARK (SCALA) ----------
+  verification:
+    <<: *spark
+    command: ["--class", "fraude.VerificationLocale", "/opt/app/fraude.jar"]
+
+  historique:
+    <<: *spark
+    depends_on: { datanode: { condition: service_healthy } }
+    command: ["--driver-memory", "2g", "--class", "fraude.AnalyseHistorique", "/opt/app/fraude.jar"]
+
+  detection:
+    <<: *spark
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      cassandra-init: { condition: service_completed_successfully }
+      datanode: { condition: service_healthy }
+    ports: ["4040:4040"]                              # interface web Spark
+    command: ["--driver-memory", "1g", "--conf", "spark.cassandra.connection.host=cassandra",
+              "--class", "fraude.DetectionStream", "/opt/app/fraude.jar"]
+
+  producteur:
+    <<: *spark
+    depends_on: { kafka-init: { condition: service_completed_successfully } }
+    environment: { DEBIT_PAR_SECONDE: "50", NOMBRE_MAX: "0" }
+    command: ["--driver-memory", "512m", "--class", "fraude.Producteur", "/opt/app/fraude.jar"]
+
+volumes:
+  hdfs-name:
+  hdfs-data:
+  cassandra:
+  metastore:
